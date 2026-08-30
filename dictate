@@ -1,0 +1,165 @@
+#!/bin/zsh
+# Push-to-talk dictation: hold a key, speak, release -> text is inserted.
+#
+#   dictate start   # bind to KEY DOWN in BetterTouchTool
+#   dictate stop    # bind to KEY UP in BetterTouchTool
+#   dictate status  # is the daemon up?
+#   dictate test    # end-to-end check using synthesized speech (no mic)
+
+emulate -L zsh
+zmodload zsh/datetime          # gives us $EPOCHREALTIME with sub-ms precision
+
+# BTT launches shell actions with a minimal PATH; sox, ffmpeg and cliclick
+# all live in Homebrew's prefix.
+export PATH="/opt/homebrew/bin:$PATH"
+
+HERE="${0:A:h}"
+PYTHON="$HERE/venv/bin/python"
+STATE_DIR="${TMPDIR:-/tmp}/dictation"
+WAV="$STATE_DIR/recording.wav"
+PIDFILE="$STATE_DIR/sox.pid"
+STARTFILE="$STATE_DIR/started_at"
+
+# ---- config (override in ~/.config/dictation/config.env) --------------------
+MIN_HOLD_MS=500                # taps shorter than this are discarded
+MAX_SECONDS=120                # hard cap on a single recording
+DELIVERY=paste                 # paste | type
+SEND_RETURN=1                  # press Return after inserting
+SOUNDS=1                       # audible start/stop feedback
+RESTORE_CLIPBOARD=1
+CLIPBOARD_RESTORE_DELAY=0.15   # let the paste land before we put the old clipboard back
+export DICTATION_MODEL="mlx-community/whisper-large-v3-turbo"
+export DICTATION_LANGUAGE=""   # e.g. "en" -- pins the language, skips detection
+export DICTATION_PROMPT=""     # bias spelling, e.g. "BetterTouchTool, mlx, Trieloff"
+
+CONFIG="$HOME/.config/dictation/config.env"
+[[ -r "$CONFIG" ]] && source "$CONFIG"
+
+mkdir -p "$STATE_DIR"
+
+now_ms() { printf '%.0f' $(( EPOCHREALTIME * 1000 )); }
+beep()   { (( SOUNDS )) && afplay "/System/Library/Sounds/$1.aiff" >/dev/null 2>&1 & }
+notify() { osascript -e "display notification \"$1\" with title \"Dictation\"" >/dev/null 2>&1; }
+
+cmd_start() {
+  cmd_stop_recording_only    # a stuck previous recording must not block this one
+  now_ms > "$STARTFILE"
+  rm -f "$WAV"
+  sox -q -d -r 16000 -c 1 -b 16 -e signed-integer "$WAV" trim 0 "$MAX_SECONDS" &
+  echo $! > "$PIDFILE"
+  beep Tink
+}
+
+# Stop sox cleanly. SIGINT (not TERM) so it finalizes the WAV header.
+cmd_stop_recording_only() {
+  [[ -r "$PIDFILE" ]] || return 0
+  local pid; pid=$(<"$PIDFILE")
+  rm -f "$PIDFILE"
+  kill -INT "$pid" 2>/dev/null || return 0
+  for _ in {1..40}; do            # up to 2s for the header to be written
+    kill -0 "$pid" 2>/dev/null || return 0
+    sleep 0.05
+  done
+  kill -9 "$pid" 2>/dev/null
+}
+
+cmd_stop() {
+  local print_only=0
+  [[ "${1:-}" == "--print" || "${1:-}" == "-p" ]] && print_only=1
+  local held=0
+  if [[ -r "$STARTFILE" ]]; then
+    held=$(( $(now_ms) - $(<"$STARTFILE") ))
+    rm -f "$STARTFILE"
+  fi
+  cmd_stop_recording_only
+
+  if (( held < MIN_HOLD_MS )); then
+    rm -f "$WAV"                  # a tap, not a dictation
+    return 0
+  fi
+
+  beep Pop
+  [[ -s "$WAV" ]] || { notify "No audio captured -- check microphone permission"; return 1; }
+
+  local text rc
+  text=$("$PYTHON" "$HERE/transcribe_client.py" "$WAV" 2>/dev/null)
+  rc=$?
+  rm -f "$WAV"
+  (( rc == 0 || rc == 3 )) || { notify "Transcription failed"; return 1; }
+
+  # Whisper emits a leading space and sometimes a trailing newline.
+  text="${text#"${text%%[![:space:]]*}"}"
+  text="${text%"${text##*[![:space:]]}"}"
+  [[ -n "$text" ]] || return 0
+
+  if (( print_only )); then
+    print -r -- "$text"
+  else
+    deliver "$text"
+  fi
+}
+
+deliver() {
+  local text="$1"
+  if [[ "$DELIVERY" == stdout ]]; then
+    print -r -- "$text"
+    return 0
+  elif [[ "$DELIVERY" == type ]]; then
+    cliclick -w 8 t:"$text"
+  else
+    local old=""
+    (( RESTORE_CLIPBOARD )) && old=$(pbpaste 2>/dev/null)
+    printf '%s' "$text" | pbcopy
+    osascript -e 'tell application "System Events" to keystroke "v" using command down'
+    if (( RESTORE_CLIPBOARD )); then
+      sleep "$CLIPBOARD_RESTORE_DELAY"
+      printf '%s' "$old" | pbcopy
+    fi
+  fi
+  (( SEND_RETURN )) && osascript -e 'tell application "System Events" to key code 36'
+  return 0
+}
+
+cmd_status() {
+  if [[ -S "$HERE/dictated.sock" ]] && "$PYTHON" - "$HERE/dictated.sock" <<'PY'
+import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.settimeout(2)
+try:
+    s.connect(sys.argv[1]); sys.exit(0)
+except OSError:
+    sys.exit(1)
+PY
+  then
+    echo "daemon: running (model preloaded, transcription will be fast)"
+  else
+    echo "daemon: NOT running -- transcription will fall back to the slow path"
+    echo "  start it with: launchctl kickstart -k gui/$UID/net.trieloff.dictated"
+  fi
+  echo "model:  $DICTATION_MODEL"
+  echo "config: $CONFIG"
+}
+
+# End-to-end check that needs no microphone: synthesize speech, transcribe it,
+# and print what came back. Does not type anything into the focused app.
+cmd_test() {
+  local aiff="$STATE_DIR/test.aiff" wav="$STATE_DIR/test.wav"
+  say -o "$aiff" "The quick brown fox jumps over the lazy dog."
+  sox -q "$aiff" -r 16000 -c 1 -b 16 "$wav"
+  echo "transcribing..."
+  local t0=$EPOCHREALTIME
+  local text; text=$("$PYTHON" "$HERE/transcribe_client.py" "$wav")
+  printf 'result (%.2fs): %s\n' $(( EPOCHREALTIME - t0 )) "$text"
+  rm -f "$aiff" "$wav"
+}
+
+# Learn proper nouns from your own writing and update DICTATION_PROMPT.
+cmd_learn() { "$PYTHON" "$HERE/harvest_nouns.py" --write "$@"; }
+
+case "${1:-}" in
+  start)  cmd_start ;;
+  stop)   shift; cmd_stop "$@" ;;
+  status) cmd_status ;;
+  test)   cmd_test ;;
+  learn)  shift; cmd_learn "$@" ;;
+  *) print -u2 "usage: dictate {start|stop [--print]|status|test|learn}"; exit 2 ;;
+esac

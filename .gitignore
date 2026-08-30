@@ -1,0 +1,16 @@
+# Python environment (recreated by install.sh)
+venv/
+__pycache__/
+*.pyc
+
+# Runtime state -- dictated.log contains transcripts of everything you dictate
+dictated.log
+dictated.sock
+
+# Generated per-machine by make-preset.py (contains absolute paths)
+dictation.bttpreset
+
+# Generated per-machine by install.sh (contains absolute paths)
+net.trieloff.dictated.plist
+
+.DS_Store
