@@ -1,5 +1,7 @@
 # Push-to-talk dictation (MLX Whisper + BetterTouchTool)
 
+![A pompous hamster in uniform stands on one big key and speaks into a microphone](https://raw.githubusercontent.com/trieloff/the-little-dictatee/main/docs/hero.webp)
+
 Hold a key, speak, release. The audio is transcribed locally by
 `whisper-large-v3-turbo` running on the GPU via MLX, then inserted into
 whatever text field has focus, followed by Return.
